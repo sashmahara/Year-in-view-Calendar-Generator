@@ -1,0 +1,894 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Year-at-Glance Calendar</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400;14..32,500;14..32,600&display=swap" rel="stylesheet" />
+    <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+  </head>
+  <body style="margin:0;">
+    <div id="root"></div>
+    <script type="text/babel" data-presets="react">
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+function parseHex(str) {
+  if (!str || typeof str !== 'string') return null;
+  const s = str.replace(/^#/, '').trim();
+  if (/^[0-9A-Fa-f]{3}$/.test(s)) return '#' + s[0]+s[0]+s[1]+s[1]+s[2]+s[2];
+  if (/^[0-9A-Fa-f]{6}$/.test(s)) return '#' + s;
+  return null;
+}
+
+function isLeapYear(y) { return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0; }
+
+function getDaysInMonth(year) {
+  return [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+}
+
+// Meeus/Jones/Butcher Easter algorithm
+function getEasterSunday(year) {
+  const a = year % 19, b = Math.floor(year / 100), c = year % 100;
+  const d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31) - 1;
+  const day   = ((h + l - 7 * m + 114) % 31) + 1;
+  return { month, day };
+}
+
+function shiftDate(year, month, day, n) {
+  const d = new Date(year, month, day + n);
+  return { month: d.getMonth(), day: d.getDate() };
+}
+
+function nthWeekday(year, month, weekday, n) {
+  let count = 0;
+  for (let d = 1; d <= 31; d++) {
+    const date = new Date(year, month, d);
+    if (date.getMonth() !== month) break;
+    if (date.getDay() === weekday && ++count === n) return d;
+  }
+}
+
+function victoriaDay(year) {
+  for (let d = 24; d >= 18; d--)
+    if (new Date(year, 4, d).getDay() === 1) return d;
+}
+
+function getHolidays(year) {
+  const easter = getEasterSunday(year);
+  const gf = shiftDate(year, easter.month, easter.day, -2);
+  const em = shiftDate(year, easter.month, easter.day,  1);
+  const h = {};
+  const add = (m, d, name) => { if (d != null) h[`${m}-${d}`] = name; };
+  add(0,  1,                             "New Year's Day");
+  add(1,  nthWeekday(year, 1, 1, 3),     'Family Day');
+  add(gf.month, gf.day,                  'Good Friday');
+  add(em.month, em.day,                  'Easter Monday');
+  add(4,  victoriaDay(year),             'Victoria Day');
+  add(6,  1,                             'Canada Day');
+  add(7,  nthWeekday(year, 7, 1, 1),     'Civic Holiday');
+  add(8,  nthWeekday(year, 8, 1, 1),     'Labour Day');
+  add(8,  30,                            'Truth & Reconciliation');
+  add(9,  nthWeekday(year, 9, 1, 2),     'Thanksgiving');
+  add(10, 11,                            'Remembrance Day');
+  add(11, 25,                            'Christmas Day');
+  add(11, 26,                            'Boxing Day');
+  return h;
+}
+
+function getISOWeek(year, month, day) {
+  const d = new Date(year, month, day);
+  const dow = d.getDay() || 7;
+  d.setDate(d.getDate() + 4 - dow);
+  const jan1 = new Date(d.getFullYear(), 0, 1);
+  return Math.ceil(((d - jan1) / 86400000 + 1) / 7);
+}
+
+// ── Settings ──────────────────────────────────────────────────────────────────
+
+const DEFAULT_SETTINGS = {
+  weekendColor:    '#f8f9fa',
+  backgroundColor: '#ffffff',
+  dayNumberColor:  '#999999',
+  dayNameColor:    '#999999',
+  holidayColor:    '#c0392b',
+  showHolidays:    false,
+  showWeekNumbers: false,
+  year:            2026,
+  subtitle:        '',
+};
+
+const COLOR_CONTROLS = [
+  { key: 'weekendColor',    label: 'Weekend',    defaultValue: '#f8f9fa' },
+  { key: 'backgroundColor', label: 'Background', defaultValue: '#ffffff' },
+  { key: 'dayNumberColor',  label: 'Numbers',    defaultValue: '#999999' },
+  { key: 'dayNameColor',    label: 'Labels',     defaultValue: '#999999' },
+  { key: 'holidayColor',    label: 'Holidays',   defaultValue: '#c0392b' },
+];
+
+function loadSettings() {
+  try {
+    const s = localStorage.getItem('calendar-poster-v2');
+    return s ? { ...DEFAULT_SETTINGS, ...JSON.parse(s) } : { ...DEFAULT_SETTINGS };
+  } catch { return { ...DEFAULT_SETTINGS }; }
+}
+
+function saveSettings(s) {
+  try { localStorage.setItem('calendar-poster-v2', JSON.stringify(s)); } catch {}
+}
+
+// ── Component ─────────────────────────────────────────────────────────────────
+
+function CalendarPoster() {
+  // History-backed settings (supports undo/redo)
+  const [history, setHistory] = React.useState(() => [loadSettings()]);
+  const [historyIndex, setHistoryIndex] = React.useState(0);
+  const settings = history[historyIndex];
+  const canUndo = historyIndex > 0;
+  const canRedo = historyIndex < history.length - 1;
+
+  React.useEffect(() => { saveSettings(settings); }, [settings]);
+
+  const pushSettings = (changes) => {
+    const next = { ...settings, ...changes };
+    setHistory(h => [...h.slice(0, historyIndex + 1), next]);
+    setHistoryIndex(i => i + 1);
+  };
+  const undo = () => { if (canUndo) setHistoryIndex(i => i - 1); };
+  const redo = () => { if (canRedo) setHistoryIndex(i => i + 1); };
+
+  // View state (not persisted)
+  const [zoom, setZoom] = React.useState(0.4);
+  const minZoom = 0.2, maxZoom = 2;
+  const zoomIn  = () => setZoom(z => Math.min(maxZoom,  +(z + 0.1).toFixed(2)));
+  const zoomOut = () => setZoom(z => Math.max(minZoom, +(z - 0.1).toFixed(2)));
+  const resetZoom = () => setZoom(0.4);
+
+  const [openPopover, setOpenPopover]       = React.useState(null);
+  const [showExportModal, setShowExportModal] = React.useState(false);
+  const [isGeneratingPdf, setIsGeneratingPdf] = React.useState(false);
+  const [isGeneratingPng, setIsGeneratingPng] = React.useState(false);
+  const [isCopying, setIsCopying]             = React.useState(false);
+
+  // Hex inputs (UI only — synced from settings on undo/redo)
+  const [hexInputs, setHexInputs] = React.useState(() => {
+    const s = loadSettings();
+    return { weekendColor: s.weekendColor, backgroundColor: s.backgroundColor,
+             dayNumberColor: s.dayNumberColor, dayNameColor: s.dayNameColor, holidayColor: s.holidayColor };
+  });
+  React.useEffect(() => {
+    setHexInputs({ weekendColor: settings.weekendColor, backgroundColor: settings.backgroundColor,
+                   dayNumberColor: settings.dayNumberColor, dayNameColor: settings.dayNameColor,
+                   holidayColor: settings.holidayColor });
+  }, [settings.weekendColor, settings.backgroundColor, settings.dayNumberColor,
+      settings.dayNameColor, settings.holidayColor]);
+
+  // Computed from year
+  const daysInMonth = React.useMemo(() => getDaysInMonth(settings.year), [settings.year]);
+  const holidays    = React.useMemo(() => getHolidays(settings.year),    [settings.year]);
+
+  // Keyboard shortcuts
+  React.useEffect(() => {
+    const onKey = (e) => {
+      const tag = e.target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (e.key === 'Escape') { setShowExportModal(false); setOpenPopover(null); return; }
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && !e.shiftKey && e.key === 'z') { e.preventDefault(); undo(); return; }
+      if (mod && (e.key === 'y' || (e.shiftKey && e.key === 'z'))) { e.preventDefault(); redo(); return; }
+      if (!mod) {
+        if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomIn(); }
+        if (e.key === '-')                  { e.preventDefault(); zoomOut(); }
+        if (e.key.toLowerCase() === 'h')    pushSettings({ showHolidays:    !settings.showHolidays });
+        if (e.key.toLowerCase() === 'w')    pushSettings({ showWeekNumbers: !settings.showWeekNumbers });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [settings, historyIndex, canUndo, canRedo]);
+
+  // Ctrl/Cmd + scroll-wheel zoom
+  const viewportRef = React.useRef(null);
+  React.useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const handler = (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.05 : -0.05;
+      setZoom(z => +(Math.min(maxZoom, Math.max(minZoom, z + delta)).toFixed(2)));
+    };
+    el.addEventListener('wheel', handler, { passive: false });
+    return () => el.removeEventListener('wheel', handler);
+  }, []);
+
+  // Calendar data
+  const calendarFont = '"Helvetica Neue", Helvetica, Arial, sans-serif';
+  const months   = ['January','February','March','April','May','June',
+                    'July','August','September','October','November','December'];
+  const dayNames = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+
+  const renderMonth = (monthIndex) => {
+    const daysCount = daysInMonth[monthIndex];
+    const firstDay  = new Date(settings.year, monthIndex, 1).getDay();
+    const days = Array.from({ length: daysCount }, (_, i) => ({
+      dayNumber: i + 1,
+      dayOfWeek: (firstDay + i) % 7,
+    }));
+    return (
+      <div className="month-row" key={monthIndex}>
+        <div className="month-label" style={{ fontFamily: calendarFont }}>
+          {months[monthIndex].slice(0, 3).toUpperCase()}
+        </div>
+        <div className="days-row">
+          {days.map(({ dayNumber, dayOfWeek }, idx) => {
+            const isWeekend   = dayOfWeek === 0 || dayOfWeek === 6;
+            const holidayName = holidays[`${monthIndex}-${dayNumber}`];
+            const isoWeek     = (settings.showWeekNumbers && dayOfWeek === 0)
+                                  ? getISOWeek(settings.year, monthIndex, dayNumber) : null;
+            return (
+              <div key={idx}
+                className={`day-cell${isWeekend ? ' weekend' : ''}`}
+                style={{
+                  backgroundColor: isWeekend ? settings.weekendColor : 'transparent',
+                  mixBlendMode: isWeekend ? 'multiply' : 'normal',
+                  fontFamily: calendarFont,
+                }}
+              >
+                <span className="day-number" style={{ color: settings.dayNumberColor }}>{dayNumber}</span>
+                <span className="day-name"   style={{ color: settings.dayNameColor   }}>{dayNames[dayOfWeek]}</span>
+                {settings.showHolidays && holidayName &&
+                  <span className="holiday-name" style={{ color: settings.holidayColor }}>{holidayName}</span>}
+                {isoWeek !== null &&
+                  <span className="week-num">W{isoWeek}</span>}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  // ── Export helpers ────────────────────────────────────────────────────────
+
+  const captureCalendar = async (scale) => {
+    const el = document.querySelector('.calendar-container');
+    if (!el) throw new Error('Calendar element not found');
+    const zc = document.querySelector('.zoom-container');
+    const origT = zc ? zc.style.transform : null;
+    if (zc) zc.style.transform = 'none';
+    await new Promise(r => setTimeout(r, 100));
+    const canvas = await window.html2canvas(el, {
+      scale, useCORS: true, logging: false, letterRendering: true,
+      width: 36 * 96, height: 24 * 96,
+    });
+    if (zc) zc.style.transform = origT || '';
+    return canvas;
+  };
+
+  const generatePdf = async () => {
+    if (!window.html2canvas || !window.jspdf?.jsPDF) { alert('Libraries not loaded. Please refresh.'); return; }
+    setIsGeneratingPdf(true);
+    try {
+      const canvas = await captureCalendar(2);
+      const { jsPDF } = window.jspdf;
+      const pdf = new jsPDF({ orientation: 'landscape', unit: 'in', format: [36, 24] });
+      pdf.addImage(canvas.toDataURL('image/jpeg', 0.98), 'JPEG', 0, 0, 36, 24);
+      pdf.save(`${settings.year}-Year-at-Glance-Calendar.pdf`);
+      setShowExportModal(false);
+    } catch (err) { console.error(err); alert('Error generating PDF. Please try again.'); }
+    finally { setIsGeneratingPdf(false); }
+  };
+
+  const generatePng = async () => {
+    if (!window.html2canvas) { alert('Libraries not loaded. Please refresh.'); return; }
+    setIsGeneratingPng(true);
+    try {
+      const calEl = document.querySelector('.calendar-container');
+      const clone = calEl.cloneNode(true);
+      clone.style.cssText = 'position:fixed;left:-99999px;top:0;width:36in;height:24in;background:transparent;';
+      document.body.appendChild(clone);
+      const canvas = await window.html2canvas(clone, {
+        backgroundColor: null, scale: 2, useCORS: true, logging: false,
+        allowTaint: true, width: 36 * 96, height: 24 * 96,
+      });
+      document.body.removeChild(clone);
+      const link = document.createElement('a');
+      link.download = `${settings.year}-Year-at-Glance-Calendar.png`;
+      link.href = canvas.toDataURL('image/png');
+      link.click();
+    } catch (err) { console.error(err); alert('Error generating PNG. Please try again.'); }
+    finally { setIsGeneratingPng(false); }
+  };
+
+  const copyToClipboard = async () => {
+    if (!window.html2canvas) { alert('Libraries not loaded. Please refresh.'); return; }
+    if (!navigator.clipboard?.write) { alert('Clipboard API not available. Try a browser that supports it, or use HTTPS.'); return; }
+    setIsCopying(true);
+    try {
+      const canvas = await captureCalendar(1);
+      await new Promise((resolve, reject) => {
+        canvas.toBlob(async (blob) => {
+          try {
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+            resolve();
+          } catch (e) { reject(e); }
+        }, 'image/png');
+      });
+    } catch (err) { console.error(err); alert('Copy failed. Your browser may block clipboard access on file:// URLs.'); }
+    finally { setIsCopying(false); }
+  };
+
+  const isExporting = isGeneratingPdf || isGeneratingPng || isCopying;
+
+  // ── Render ────────────────────────────────────────────────────────────────
+
+  const CalendarContent = () => (
+    <>
+      <div className="calendar-title" style={{ fontFamily: calendarFont }}>{settings.year}</div>
+      {settings.subtitle &&
+        <div className="calendar-subtitle" style={{ fontFamily: calendarFont }}>{settings.subtitle}</div>}
+      <div className="months-grid">{months.map((_, idx) => renderMonth(idx))}</div>
+    </>
+  );
+
+  return (
+    <div className="app-shell">
+      <style>{`
+        @media print {
+          @page { size: 36in 24in; margin: 0; }
+          html, body { margin: 0; padding: 0; }
+          .toolbar { display: none !important; }
+          .viewport { overflow: visible; }
+          .zoom-container { transform: none !important; width: 36in !important; height: 24in !important; }
+        }
+
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+        html, body { height: 100%; }
+
+        .app-shell {
+          min-height: 100vh;
+          background: #0c0c0c;
+          display: flex;
+          flex-direction: column;
+          font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+          -webkit-font-smoothing: antialiased;
+        }
+
+        /* ── Toolbar ── */
+        .toolbar {
+          display: flex;
+          align-items: center;
+          height: 48px;
+          padding: 0 16px;
+          background: #111111;
+          border-bottom: 1px solid rgba(255,255,255,0.06);
+          flex-shrink: 0;
+          gap: 0;
+          position: relative;
+          z-index: 50;
+        }
+
+        .toolbar-brand {
+          display: flex;
+          align-items: center;
+          gap: 4px;
+          padding-right: 4px;
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .toolbar-brand-year {
+          font-size: 13px;
+          font-weight: 600;
+          color: #f0f0f0;
+          letter-spacing: -0.02em;
+          min-width: 36px;
+          text-align: center;
+        }
+        .toolbar-brand-sub {
+          font-size: 12px;
+          font-weight: 400;
+          color: #888;
+          margin-left: 2px;
+        }
+        .year-nav-btn {
+          background: transparent;
+          border: none;
+          color: #666;
+          font-size: 14px;
+          cursor: pointer;
+          padding: 2px 4px;
+          line-height: 1;
+          transition: color 0.12s;
+          flex-shrink: 0;
+        }
+        .year-nav-btn:hover { color: #ddd; }
+
+        .toolbar-sep {
+          width: 1px;
+          height: 18px;
+          background: rgba(255,255,255,0.07);
+          margin: 0 10px;
+          flex-shrink: 0;
+        }
+
+        /* ── Undo/Redo ── */
+        .undo-group { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+        .undo-btn {
+          width: 28px; height: 28px;
+          background: transparent;
+          border: 1px solid rgba(255,255,255,0.08);
+          border-radius: 5px;
+          color: #666;
+          cursor: pointer;
+          display: flex; align-items: center; justify-content: center;
+          transition: background 0.12s, color 0.12s;
+          flex-shrink: 0;
+        }
+        .undo-btn:hover:not(:disabled) { background: rgba(255,255,255,0.06); color: #ddd; }
+        .undo-btn:disabled { opacity: 0.28; cursor: not-allowed; }
+
+        /* ── Color triggers ── */
+        .toolbar-colors { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+        .color-trigger {
+          position: relative;
+          display: flex; align-items: center; gap: 6px;
+          padding: 5px 9px;
+          border-radius: 6px;
+          border: 1px solid transparent;
+          background: transparent;
+          color: #999;
+          font-size: 12px;
+          font-family: inherit;
+          cursor: pointer;
+          transition: background 0.12s, color 0.12s, border-color 0.12s;
+          white-space: nowrap;
+        }
+        .color-trigger:hover { background: rgba(255,255,255,0.05); color: #ddd; }
+        .color-trigger.active { background: rgba(255,255,255,0.07); border-color: rgba(255,255,255,0.1); color: #e0e0e0; }
+        .color-swatch { width: 13px; height: 13px; border-radius: 50%; border: 1.5px solid rgba(255,255,255,0.18); flex-shrink: 0; }
+
+        /* ── Toggle buttons (holidays, week numbers) ── */
+        .toggle-btn {
+          display: flex; align-items: center; gap: 5px;
+          padding: 5px 9px;
+          border-radius: 6px;
+          border: 1px solid rgba(255,255,255,0.08);
+          background: transparent;
+          color: #999;
+          font-size: 12px;
+          font-family: inherit;
+          cursor: pointer;
+          transition: background 0.12s, color 0.12s, border-color 0.12s;
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .toggle-btn:hover { background: rgba(255,255,255,0.05); color: #ddd; }
+        .toggle-btn.active { background: rgba(255,255,255,0.07); border-color: rgba(255,255,255,0.14); color: #e8e8e8; }
+        .holiday-dot { width: 7px; height: 7px; border-radius: 50%; opacity: 0.7; flex-shrink: 0; }
+        .toggle-btn.active .holiday-dot { opacity: 1; }
+
+        /* ── Zoom controls ── */
+        .zoom-group {
+          display: flex; align-items: center;
+          border: 1px solid rgba(255,255,255,0.08);
+          border-radius: 6px;
+          overflow: hidden;
+          flex-shrink: 0;
+        }
+        .zoom-btn {
+          width: 28px; height: 28px;
+          background: transparent; border: none;
+          color: #999; font-size: 15px; line-height: 1;
+          cursor: pointer; display: flex; align-items: center; justify-content: center;
+          transition: background 0.12s, color 0.12s;
+          font-family: inherit;
+        }
+        .zoom-btn:hover { background: rgba(255,255,255,0.06); color: #eee; }
+        .zoom-val {
+          padding: 0 8px; font-size: 11.5px; font-variant-numeric: tabular-nums;
+          color: #aaa; min-width: 38px; text-align: center;
+          border-left: 1px solid rgba(255,255,255,0.08);
+          border-right: 1px solid rgba(255,255,255,0.08);
+          height: 28px; display: flex; align-items: center; justify-content: center;
+        }
+        .zoom-reset {
+          height: 28px; padding: 0 9px; background: transparent; border: none;
+          border-left: 1px solid rgba(255,255,255,0.08);
+          color: #888; font-size: 11px; font-family: inherit; cursor: pointer;
+          transition: background 0.12s, color 0.12s;
+        }
+        .zoom-reset:hover { background: rgba(255,255,255,0.06); color: #ddd; }
+
+        /* ── Export button ── */
+        .export-btn {
+          display: flex; align-items: center; gap: 5px;
+          padding: 6px 13px;
+          background: #f0f0f0; color: #111;
+          border: none; border-radius: 6px;
+          font-size: 12.5px; font-weight: 500; font-family: inherit;
+          cursor: pointer; transition: background 0.12s;
+          white-space: nowrap; flex-shrink: 0;
+        }
+        .export-btn:hover { background: #fff; }
+        .export-btn svg { flex-shrink: 0; }
+
+        /* ── Popovers ── */
+        .popover-backdrop { position: fixed; inset: 0; z-index: 20; }
+        .popover {
+          position: absolute; top: calc(100% + 8px); left: 0; z-index: 30;
+          background: #1a1a1a;
+          border: 1px solid rgba(255,255,255,0.11);
+          border-radius: 10px;
+          box-shadow: 0 20px 48px rgba(0,0,0,0.55), 0 0 0 0.5px rgba(0,0,0,0.4);
+          padding: 14px; min-width: 210px;
+        }
+        .popover-label {
+          font-size: 10.5px; font-weight: 500; color: #888;
+          text-transform: uppercase; letter-spacing: 0.07em; margin-bottom: 10px;
+        }
+        .popover-row { display: flex; align-items: center; gap: 8px; }
+        .popover input[type="color"] {
+          width: 34px; height: 34px; padding: 2px;
+          border: 1px solid rgba(255,255,255,0.1); border-radius: 6px;
+          cursor: pointer; background: #111; flex-shrink: 0;
+        }
+        .popover input[type="text"] {
+          flex: 1; padding: 6px 9px; font-size: 12px;
+          font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+          border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;
+          background: #111; color: #d0d0d0; outline: none;
+          transition: border-color 0.15s;
+        }
+        .popover input[type="text"]:focus { border-color: rgba(255,255,255,0.2); }
+        .subtitle-popover { min-width: 260px; }
+        .subtitle-popover input[type="text"] { font-family: inherit; width: 100%; }
+        .popover-reset {
+          display: block; width: 100%; margin-top: 10px; padding: 6px 10px;
+          border: 1px solid rgba(255,255,255,0.07); background: transparent;
+          color: #888; border-radius: 6px; cursor: pointer;
+          font-size: 11.5px; font-family: inherit;
+          transition: border-color 0.12s, color 0.12s, background 0.12s; text-align: center;
+        }
+        .popover-reset:hover { border-color: rgba(255,255,255,0.14); color: #ddd; background: rgba(255,255,255,0.04); }
+
+        /* ── Viewport ── */
+        .viewport {
+          flex: 1; overflow: auto; padding: 40px;
+          background-color: #0c0c0c;
+          background-image: radial-gradient(circle, rgba(255,255,255,0.055) 1px, transparent 1px);
+          background-size: 22px 22px;
+        }
+        .zoom-container { transform-origin: top left; width: 36in; height: 24in; }
+
+        /* ── Calendar (print-scale) ── */
+        .calendar-container {
+          background: white; width: 100%; height: 100%;
+          padding: 0.5in 1in 1in 1in;
+          display: flex; flex-direction: column;
+          font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+        }
+        .calendar-title {
+          text-align: center; font-size: 110px; font-weight: 700;
+          letter-spacing: 0.02em; margin-bottom: 10px; color: rgba(0,0,0,0.8);
+        }
+        .calendar-subtitle {
+          text-align: center; font-size: 52px; font-weight: 400;
+          color: rgba(0,0,0,0.45); letter-spacing: 0.04em; margin-bottom: 16px;
+        }
+        .months-grid { display: flex; flex-direction: column; flex: 1; margin: 0 0.15in; }
+        .month-row { display: flex; flex: 1; min-height: 0; }
+        .month-label {
+          flex: 0 0 110px; width: 110px; padding: 10px 24px 10px 0;
+          font-size: 36pt; font-weight: 700; letter-spacing: 0.05em;
+          border-bottom: 1px solid #e5e7eb;
+          display: flex; align-items: center; justify-content: flex-end;
+          text-align: right; text-transform: uppercase; color: rgba(0,0,0,0.8);
+        }
+        .days-row { display: flex; flex: 1; min-width: 0; border-bottom: 1px solid #e5e7eb; }
+        .month-row:last-child .days-row,
+        .month-row:last-child .month-label { border-bottom: none; }
+        .day-cell {
+          flex: 1; min-width: 0; min-height: 0;
+          border-right: 1px solid #f3f4f6;
+          padding: 18px 12px;
+          display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start;
+          gap: 8px;
+          overflow: hidden;
+        }
+        .day-cell:first-child { border-left: 1px solid #f3f4f6; }
+        .day-cell:last-child  { border-right: 1px solid #f3f4f6; }
+        .day-number { font-size: 20pt; font-weight: 600; line-height: 1; }
+        .day-name   { font-size: 16pt; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; }
+        .holiday-name { font-size: 9pt; font-weight: 500; line-height: 1.25; letter-spacing: 0.01em; }
+        .week-num { font-size: 9pt; font-weight: 400; color: rgba(0,0,0,0.28); letter-spacing: 0.04em; margin-top: auto; line-height: 1; }
+
+        /* ── Export modal ── */
+        .modal-backdrop {
+          position: fixed; inset: 0;
+          background: rgba(0,0,0,0.72);
+          backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+          z-index: 100; display: flex; align-items: center; justify-content: center; padding: 24px;
+        }
+        .modal {
+          background: #141414; border: 1px solid rgba(255,255,255,0.09); border-radius: 14px;
+          width: 620px; max-width: 100%; max-height: 90vh;
+          display: flex; flex-direction: column;
+          box-shadow: 0 32px 80px rgba(0,0,0,0.6); overflow: hidden;
+        }
+        .modal-header {
+          display: flex; align-items: center; justify-content: space-between;
+          padding: 18px 20px 16px; border-bottom: 1px solid rgba(255,255,255,0.06);
+        }
+        .modal-title { font-size: 14px; font-weight: 600; color: #e8e8e8; letter-spacing: -0.01em; }
+        .modal-close {
+          width: 28px; height: 28px; background: transparent; border: none;
+          color: #555; font-size: 18px; line-height: 1; cursor: pointer; border-radius: 6px;
+          display: flex; align-items: center; justify-content: center;
+          transition: background 0.12s, color 0.12s;
+        }
+        .modal-close:hover { background: rgba(255,255,255,0.07); color: #ccc; }
+        .modal-body { padding: 20px; overflow: auto; flex: 1; display: flex; flex-direction: column; gap: 16px; }
+        .modal-info { font-size: 12.5px; color: #888; line-height: 1.65; }
+        .modal-info strong { color: #bbb; font-weight: 500; }
+        .modal-preview-wrap {
+          background: #0c0c0c; border: 1px solid rgba(255,255,255,0.06); border-radius: 8px;
+          display: flex; align-items: center; justify-content: center; padding: 20px; min-height: 200px;
+        }
+        .modal-preview { position: relative; width: 552px; height: 368px; flex-shrink: 0; overflow: hidden; border-radius: 2px; box-shadow: 0 0 0 1px rgba(255,255,255,0.08); }
+        .modal-preview-inner {
+          padding: 0.5in 1in 1in 1in; display: flex; flex-direction: column;
+          font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+          transform: scale(0.16); transform-origin: top left;
+          width: 36in; height: 24in; position: absolute; top: 0; left: 0;
+        }
+        .modal-footer {
+          display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+          padding: 14px 20px; border-top: 1px solid rgba(255,255,255,0.06);
+        }
+        .btn {
+          display: flex; align-items: center; gap: 5px; padding: 7px 14px;
+          border-radius: 7px; font-size: 12.5px; font-weight: 500; font-family: inherit;
+          cursor: pointer; border: 1px solid transparent;
+          transition: background 0.12s, color 0.12s, border-color 0.12s; white-space: nowrap;
+        }
+        .btn:disabled { opacity: 0.45; cursor: not-allowed; pointer-events: none; }
+        .btn-ghost { background: transparent; border-color: rgba(255,255,255,0.08); color: #999; }
+        .btn-ghost:hover { background: rgba(255,255,255,0.05); color: #ddd; border-color: rgba(255,255,255,0.12); }
+        .btn-outline { background: transparent; border-color: rgba(255,255,255,0.12); color: #ddd; }
+        .btn-outline:hover { background: rgba(255,255,255,0.06); border-color: rgba(255,255,255,0.18); color: #fff; }
+        .btn-primary { background: #f0f0f0; border-color: #f0f0f0; color: #111; }
+        .btn-primary:hover { background: #fff; border-color: #fff; }
+
+        /* ── Keyboard hint ── */
+        .kbd-hint {
+          font-size: 10px; color: rgba(255,255,255,0.2);
+          padding: 14px 20px 0;
+          line-height: 1.7;
+        }
+      `}</style>
+
+      {/* ── Toolbar ── */}
+      <div className="toolbar">
+
+        {/* Year picker */}
+        <div className="toolbar-brand">
+          <button type="button" className="year-nav-btn" onClick={() => pushSettings({ year: settings.year - 1 })} title="Previous year">‹</button>
+          <span className="toolbar-brand-year">{settings.year}</span>
+          <button type="button" className="year-nav-btn" onClick={() => pushSettings({ year: settings.year + 1 })} title="Next year">›</button>
+          <span className="toolbar-brand-sub">Year at a Glance</span>
+        </div>
+
+        <div className="toolbar-sep" />
+
+        {/* Undo / Redo */}
+        <div className="undo-group">
+          <button type="button" className="undo-btn" onClick={undo} disabled={!canUndo} title="Undo (⌘Z)">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+              <path d="M2 4.5H7.5C9.157 4.5 10.5 5.843 10.5 7.5C10.5 9.157 9.157 10.5 7.5 10.5H5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/>
+              <path d="M4 2.5L2 4.5L4 6.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/>
+            </svg>
+          </button>
+          <button type="button" className="undo-btn" onClick={redo} disabled={!canRedo} title="Redo (⌘⇧Z)">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+              <path d="M10 4.5H4.5C2.843 4.5 1.5 5.843 1.5 7.5C1.5 9.157 2.843 10.5 4.5 10.5H7" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/>
+              <path d="M8 2.5L10 4.5L8 6.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <div className="toolbar-sep" />
+
+        {/* Color controls */}
+        <div className="toolbar-colors">
+          {COLOR_CONTROLS.map(({ key, label, defaultValue }) => (
+            <div key={key} style={{ position: 'relative' }}>
+              <button
+                type="button"
+                className={`color-trigger${openPopover === key ? ' active' : ''}`}
+                onClick={() => setOpenPopover(openPopover === key ? null : key)}
+              >
+                <span className="color-swatch" style={{ backgroundColor: settings[key] }} />
+                {label}
+              </button>
+              {openPopover === key && (
+                <div className="popover" onClick={e => e.stopPropagation()}>
+                  <div className="popover-label">{label}</div>
+                  <div className="popover-row">
+                    <input type="color" value={settings[key]}
+                      onChange={e => {
+                        pushSettings({ [key]: e.target.value });
+                        setHexInputs(h => ({ ...h, [key]: e.target.value }));
+                      }}
+                    />
+                    <input type="text" value={hexInputs[key]}
+                      onChange={e => {
+                        setHexInputs(h => ({ ...h, [key]: e.target.value }));
+                        const norm = parseHex(e.target.value);
+                        if (norm) pushSettings({ [key]: norm });
+                      }}
+                      placeholder={defaultValue} spellCheck={false}
+                    />
+                  </div>
+                  <button type="button" className="popover-reset"
+                    onClick={() => {
+                      pushSettings({ [key]: defaultValue });
+                      setHexInputs(h => ({ ...h, [key]: defaultValue }));
+                    }}
+                  >Reset to default</button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="toolbar-sep" />
+
+        {/* Subtitle */}
+        <div style={{ position: 'relative' }}>
+          <button
+            type="button"
+            className={`color-trigger${openPopover === 'subtitle' ? ' active' : ''}`}
+            onClick={() => setOpenPopover(openPopover === 'subtitle' ? null : 'subtitle')}
+          >
+            {settings.subtitle ? `"${settings.subtitle.slice(0, 12)}${settings.subtitle.length > 12 ? '…' : ''}"` : 'Subtitle'}
+          </button>
+          {openPopover === 'subtitle' && (
+            <div className="popover subtitle-popover" onClick={e => e.stopPropagation()}>
+              <div className="popover-label">Subtitle</div>
+              <input type="text" value={settings.subtitle}
+                onChange={e => pushSettings({ subtitle: e.target.value })}
+                placeholder="e.g. Smith Family, Team 2026…"
+                spellCheck={false}
+              />
+              {settings.subtitle &&
+                <button type="button" className="popover-reset" onClick={() => pushSettings({ subtitle: '' })}>Clear</button>}
+            </div>
+          )}
+        </div>
+
+        {/* Holidays toggle */}
+        <button type="button"
+          className={`toggle-btn${settings.showHolidays ? ' active' : ''}`}
+          onClick={() => pushSettings({ showHolidays: !settings.showHolidays })}
+          title="Toggle holidays (H)"
+        >
+          <span className="holiday-dot" style={{ background: settings.holidayColor }} />
+          Holidays
+        </button>
+
+        {/* Week numbers toggle */}
+        <button type="button"
+          className={`toggle-btn${settings.showWeekNumbers ? ' active' : ''}`}
+          onClick={() => pushSettings({ showWeekNumbers: !settings.showWeekNumbers })}
+          title="Toggle week numbers (W)"
+        >
+          Week #s
+        </button>
+
+        <div className="toolbar-sep" />
+
+        {/* Zoom */}
+        <div className="zoom-group">
+          <button type="button" className="zoom-btn" onClick={zoomOut} title="Zoom out (−)">−</button>
+          <span className="zoom-val">{Math.round(zoom * 100)}%</span>
+          <button type="button" className="zoom-btn" onClick={zoomIn} title="Zoom in (+)">+</button>
+          <button type="button" className="zoom-reset" onClick={resetZoom}>Reset</button>
+        </div>
+
+        <div className="toolbar-sep" />
+
+        {/* Export */}
+        <button type="button" className="export-btn" onClick={() => setShowExportModal(true)}>
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+            <path d="M6 1v7M3.5 5.5L6 8l2.5-2.5M2 10h8" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/>
+          </svg>
+          Export
+        </button>
+
+        {openPopover && <div className="popover-backdrop" onClick={() => setOpenPopover(null)} />}
+      </div>
+
+      {/* ── Calendar viewport ── */}
+      <div className="viewport" ref={viewportRef}>
+        <div className="zoom-container" style={{ transform: `scale(${zoom})` }}>
+          <div className="calendar-container" style={{ backgroundColor: settings.backgroundColor }}>
+            <CalendarContent />
+          </div>
+        </div>
+      </div>
+
+      {/* ── Export modal ── */}
+      {showExportModal && (
+        <div className="modal-backdrop" onClick={() => setShowExportModal(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <span className="modal-title">Export Calendar</span>
+              <button type="button" className="modal-close" onClick={() => setShowExportModal(false)} aria-label="Close">×</button>
+            </div>
+
+            <div className="modal-body">
+              <p className="modal-info">
+                <strong>Poster size:</strong> 36″ × 24″ landscape. Preview is scaled down — exports are full resolution.<br />
+                <strong>PDF</strong> is recommended for print shops. <strong>PNG</strong> exports with a transparent background.
+              </p>
+
+              <div className="modal-preview-wrap">
+                <div className="modal-preview">
+                  <div className="modal-preview-inner" style={{ backgroundColor: settings.backgroundColor }}>
+                    <CalendarContent />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="kbd-hint">
+              Shortcuts: <strong>H</strong> holidays · <strong>W</strong> week#s · <strong>+/−</strong> zoom · <strong>⌘Z</strong> undo · <strong>⌘⇧Z</strong> redo · <strong>Ctrl+scroll</strong> zoom
+            </div>
+
+            <div className="modal-footer">
+              <button type="button" className="btn btn-ghost" onClick={() => setShowExportModal(false)} disabled={isExporting}>Cancel</button>
+              <button type="button" className="btn btn-outline" onClick={copyToClipboard} disabled={isExporting}>
+                {isCopying ? 'Copying…' : 'Copy Image'}
+              </button>
+              <button type="button" className="btn btn-outline" onClick={generatePng} disabled={isExporting}>
+                {isGeneratingPng ? 'Generating…' : 'PNG (transparent)'}
+              </button>
+              <button type="button" className="btn btn-primary" onClick={generatePdf} disabled={isExporting}>
+                {isGeneratingPdf ? 'Generating…' : 'Download PDF'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+(function () {
+  var rootElement = document.getElementById('root');
+  if (!rootElement || !window.ReactDOM || !window.React) {
+    console.error('CalendarPoster: missing root element or React/ReactDOM');
+    return;
+  }
+  if (typeof window.ReactDOM.createRoot === 'function') {
+    window.ReactDOM.createRoot(rootElement).render(window.React.createElement(CalendarPoster));
+  } else if (typeof window.ReactDOM.render === 'function') {
+    window.ReactDOM.render(window.React.createElement(CalendarPoster), rootElement);
+  } else {
+    console.error('CalendarPoster: ReactDOM has no render/createRoot');
+  }
+})();
+    </script>
+  </body>
+</html>
